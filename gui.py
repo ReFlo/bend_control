@@ -6,6 +6,7 @@ import configparser
 from pickletools import int4
 import threading
 import queue
+import os
 import time
 from pathlib import Path
 from numpy import False_
@@ -16,7 +17,7 @@ import pigpio
 
 # from tkinter import *
 # Explicit imports to satisfy Flake8
-from tkinter import Tk, Canvas, Entry, Text, Button, PhotoImage, Menu, Toplevel, StringVar
+from tkinter import Tk, Canvas, Entry, Text, Button, PhotoImage, Menu, Toplevel, StringVar, Label
 import tkinter
 from tkinter.constants import DISABLED
 
@@ -32,6 +33,10 @@ PIN_DOWN = 21
 PIN_REMOTE_START = 23
 PIN_REMOTE_STOP = 24
 
+if os.environ.get('DISPLAY','') == '':
+    print('no display found. Using :0.0')
+    os.environ.__setitem__('DISPLAY', ':0.0')
+
 def relative_to_assets(path: str) -> Path:
         return ASSETS_PATH / Path(path)
 
@@ -39,6 +44,7 @@ class GUI():
 
     def __init__(self,parent):
         self.str_angle = str()
+        self.str_offset = str()
         self.stop_offset = float()
         self.stop_value = float()
         self.fl_set_angle = float()
@@ -49,6 +55,7 @@ class GUI():
         self.run_bending = False
         self.running = True
         self.start_sett = ''
+        self.edit_angle = True
 
         #--------- get config data--------------
         self.config.read(CONFIG)
@@ -88,8 +95,9 @@ class GUI():
 
 
         ########## Update displays #########
-        self.change_stop_offset(int(self.config['DEFAULT']['stop_offset']))
+        self.change_stop_offset(float(self.config['DEFAULT']['stop_offset']))
         self.setting_angle(self.config['DEFAULT']['set_angle'])
+        self.change_edit_angle(True)
         ######### Load last values of angle and length ###############
         # self.get_angle(float(self.config['DEFAULT']['angle']))
         # self.enc.counter = int(self.config['DEFAULT']['angle'])
@@ -225,7 +233,7 @@ class GUI():
             image=self.button_image_7,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('Enter'),
+            command=lambda: self.add_digit('Enter'),
             relief="flat",
             state="disabled"
         )
@@ -242,7 +250,7 @@ class GUI():
             image=self.button_image_8,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('0'),
+            command=lambda: self.add_digit('0'),
             relief="flat"
         )
         self.button_8.place(
@@ -258,7 +266,7 @@ class GUI():
             image=self.button_image_9,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('.'),
+            command=lambda: self.add_digit('.'),
             relief="flat"
         )
         self.button_9.place(
@@ -274,7 +282,7 @@ class GUI():
             image=self.button_image_10,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda:self.add_digit_to_angle('C'),
+            command=lambda:self.add_digit('C'),
             relief="flat"
         )
         self.button_10.place(
@@ -291,7 +299,7 @@ class GUI():
             image=self.button_image_11,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('7'),
+            command=lambda: self.add_digit('7'),
             relief="flat"
         )
         self.button_11.place(
@@ -307,7 +315,7 @@ class GUI():
             image=self.button_image_12,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('8'),
+            command=lambda: self.add_digit('8'),
             relief="flat"
         )
         self.button_12.place(
@@ -323,7 +331,7 @@ class GUI():
             image=self.button_image_13,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('9'),
+            command=lambda: self.add_digit('9'),
             relief="flat"
         )
         self.button_13.place(
@@ -339,7 +347,7 @@ class GUI():
             image=self.button_image_14,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('4'),
+            command=lambda: self.add_digit('4'),
             relief="flat"
         )
         self.button_14.place(
@@ -355,7 +363,7 @@ class GUI():
             image=self.button_image_15,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('5'),
+            command=lambda: self.add_digit('5'),
             relief="flat"
         )
         self.button_15.place(
@@ -371,7 +379,7 @@ class GUI():
             image=self.button_image_16,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('6'),
+            command=lambda: self.add_digit('6'),
             relief="flat"
         )
         self.button_16.place(
@@ -387,7 +395,7 @@ class GUI():
             image=self.button_image_17,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('3'),
+            command=lambda: self.add_digit('3'),
             relief="flat"
         )
         self.button_17.place(
@@ -403,7 +411,7 @@ class GUI():
             image=self.button_image_18,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('2'),
+            command=lambda: self.add_digit('2'),
             relief="flat"
         )
         self.button_18.place(
@@ -419,7 +427,7 @@ class GUI():
             image=self.button_image_19,
             borderwidth=0,
             highlightthickness=0,
-            command=lambda: self.add_digit_to_angle('1'),
+            command=lambda: self.add_digit('1'),
             relief="flat"
         )
         self.button_19.place(
@@ -445,15 +453,34 @@ class GUI():
             fill="#000000",
             font=("Roboto", 64 * -1)
         )
-
-        self.canvas.create_text(
-            114.0,
-            405.0,
+        
+        self.button_limit = Button(
             anchor="w",
             text="Anschlag:",
-            fill="#000000",
-            font=("Roboto", 64 * -1)
+            font=("Roboto", 64 * -1),
+            borderwidth=0,
+            highlightthickness=0,
+            command=lambda: self.change_edit_angle(False),
+            relief="flat",
+            background="#FFFFFF"
+
         )
+
+        self.button_limit.place(
+            x=114.0,
+            y=355.0,
+            width=300.0,
+            height=100.0
+        )
+
+        # self.canvas.create_text(
+        #     114.0,
+        #     405.0,
+        #     anchor="w",
+        #     text="Anschlag:",
+        #     fill="#000000",
+        #     font=("Roboto", 64 * -1)
+        # )
 
         self.canvas.create_rectangle(
             451.0,
@@ -498,16 +525,45 @@ class GUI():
             font=("Roboto", 64 * -1)
         )
 
-        self.canvas.create_text(
-            109.0,
-            125.0,
+        # self.canvas.create_text(
+        #     109.0,
+        #     125.0,
+        #     anchor="w",
+        #     text="Soll:",
+        #     fill="#000000",
+        #     font=("Roboto", 64 * -1)
+        # )
+
+        self.button_set_angle = Button(
             anchor="w",
             text="Soll:",
-            fill="#000000",
-            font=("Roboto", 64 * -1)
+            font=("Roboto", 64 * -1),
+            borderwidth=0,
+            highlightthickness=0,
+            command=lambda: self.change_edit_angle(True),
+            relief="flat",
+            background="#FFFFFF"
+        )
+
+        self.button_set_angle.place(
+            x=109.0,
+            y=75.0,
+            width=300.0,
+            height=100.0
+
         )
         
-    def add_digit_to_angle(self, value):
+    def change_edit_angle(self, edit_object):
+        self.edit_angle = edit_object
+        if edit_object:
+            self.button_set_angle.config(bg='grey')
+            self.button_limit.config(bg='white')
+        else:
+            self.button_set_angle.config(bg='white')
+            self.button_limit.config(bg='grey')
+    
+            
+    def add_digit(self, value):
 
         if value == 'C':
             self.start_sett = self.start_sett + value
@@ -515,21 +571,35 @@ class GUI():
                 self.start_sett=''
                 self.open_settings()
                 return
-            self.str_angle = str()
-            self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+            if self.edit_angle:
+                self.str_angle = str()
+                self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+            else:
+                self.str_offset = str()
+                self.canvas.itemconfig(self.current_length, text="")
             self.button_7['state']='disable'
             return
 
         if value == 'Enter':
             self.prev_ins = ""
-            if float(self.str_angle) <= self.max_angle:
-                self.setting_angle(self.str_angle)
-                self.str_angle = str()
-                self.button_7['state']='disable'
+            if self.edit_angle:
+                if float(self.str_angle) <= self.max_angle:
+                    self.setting_angle(self.str_angle)
+                    self.str_angle = str()
+            else:
+                fl_offset = float(self.str_offset)
+                self.stop_offset= fl_offset - self.fl_current_length
+                self.str_offset = str()
+            self.button_7['state']='disable'
             return
 
-        self.str_angle = self.str_angle + value
-        self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+        if self.edit_angle:
+            self.str_angle = self.str_angle + value
+            self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+        else:
+            self.str_offset = self.str_offset + value
+            self.canvas.itemconfig(self.current_length, text=self.str_offset)
+
         self.button_7['state']='normal'
         self.start_sett = ''
 
@@ -583,7 +653,7 @@ class GUI():
             self.canvas.itemconfigure(self.current_angle, text=''.join(['0.0',"°"]))
     
     def display_current_length(self):
-        self.canvas.itemconfig(self.current_length, text=str(self.fl_current_length+ self.stop_offset))
+        self.canvas.itemconfig(self.current_length, text=str(self.fl_current_length + self.stop_offset))
   
     def start_bending(self,gpio=0, level=0, tick=0):
         print("start bending")
@@ -599,9 +669,12 @@ class GUI():
 
 
     def bend(self, set_angle):
+        start_time = time.time()
         while self.run_bending == True :
 
             while(self.fl_current_angle < (set_angle-0.9) and self.run_bending==True):
+                    if (time.time()-start_time)>1.0 and self.fl_current_angle<5.0:
+                        break
                     # print("Moving up")
                     self.pi.write(PIN_UP, 1)
                     time.sleep(0.00001)
@@ -639,10 +712,15 @@ class GUI():
         self.display_current_angle()
 
     def get_length(self, length):
-        self.fl_current_length = length/20
+        length = length/20
+        if abs(self.fl_current_length - length) >= 0.1:
+           self.fl_current_length = length
+           self.canvas.itemconfigure(self.current_length, text=f'{self.fl_current_length + self.stop_offset:.1f}')
+        print(length)
         # self.config.set('DEFAULT','length', str(int(length)))
         # self.config.write(self.file)
-        self.canvas.itemconfigure(self.current_length, text=f'{self.fl_current_length + self.stop_offset:.1f}')
+
+        
 
     def on_closing(self):
         self.running = False
@@ -839,7 +917,7 @@ class INIT():
 # -------------------- Start Mainloop --------------------
 if __name__ == "__main__":
     window = Tk()
-    # window.attributes("-fullscreen", True) 
+    window.attributes("-fullscreen", True) 
     window.geometry("1280x800")
     window.configure(bg = "#FFFFFF")
     window.resizable(True, True)

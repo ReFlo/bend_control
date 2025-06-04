@@ -1,0 +1,5 @@
+#!/bin/sh
+
+cd /home/pi/bend_control
+sudo -E python3 gui.py
+cd /
