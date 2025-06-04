@@ -1,0 +1,1 @@
+@reboot /home/pi/bend_launcher.sh >/home/pi/logs/cronlog 2>&1
