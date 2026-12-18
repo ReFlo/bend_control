@@ -21,3 +21,15 @@ Youtube:
 https://youtu.be/NAJ_HeRE2GU
 
 
+
+Entwicklung & Tests
+-------------------
+Die Logik (Eingabeprüfung, Biegeablauf mit Stopp/Stall/Timeout, Encoder-Umrechnung) liegt in `bend_logic.py`, der Hardwarezugriff in `hardware.py`. Ohne `pigpio` (z. B. am Entwicklungs-PC) oder mit `BEND_SIMULATE=1` startet die GUI im Simulationsmodus – Code muss dafür nicht mehr auskommentiert werden.
+
+Tests (nur Python-Standardbibliothek nötig):
+
+```
+python -m unittest discover -s tests -v
+```
+
+Optionale Einstellung in `Settings.INI`: `length_divisor` (Encoder-Counts pro mm für den Anschlag, Standard 20).

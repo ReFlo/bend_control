@@ -3,103 +3,92 @@
 # https://github.com/ParthJadhav/Tkinter-Designer
 
 import configparser
-from pickletools import int4
+import os
+import sys
 import threading
 import queue
-import time
 from pathlib import Path
-from numpy import False_
-#from pigpio_encoder.rotary import Rotary
-import pigpio
-from datetime import datetime
 
-
-
-# from tkinter import *
-# Explicit imports to satisfy Flake8
-from tkinter import Tk, Canvas, Entry, Text, Button, PhotoImage, Menu, Toplevel, StringVar, Label
+from tkinter import Tk, Canvas, Button, PhotoImage, Toplevel
 import tkinter
-from tkinter.constants import DISABLED
+
+import bend_logic as logic
+from hardware import create_hardware, PIN_UP, PIN_DOWN
 
 
 OUTPUT_PATH = Path(__file__).parent
 ASSETS_PATH = OUTPUT_PATH / Path("./assets")
 
-CONFIG = 'Settings.INI'
+CONFIG = OUTPUT_PATH / 'Settings.INI'
 
-PIN_UP = 20
-PIN_DOWN = 21
-
-PIN_REMOTE_START = 23
-PIN_REMOTE_STOP = 24
+UI_POLL_MS = 30  # how often queued updates from worker threads are drawn
 
 def relative_to_assets(path: str) -> Path:
         return ASSETS_PATH / Path(path)
 
 class GUI():
 
-    def __init__(self,parent):
+    def __init__(self, parent, hardware=None):
         self.str_angle = str()
         self.str_offset = str()
-        self.stop_offset = float()
-        self.stop_value = float()
-        self.fl_set_angle = float()
-        self.fl_current_angle = float()
-        self.fl_current_length = float()
+        self.stop_offset = 0.0
+        self.fl_set_angle = 0.0
+        self.fl_current_angle = 0.0
+        self.fl_current_length = 0.0
         self.config = configparser.ConfigParser()
-        self.window = parent    
+        self.window = parent
         self.run_bending = False
         self.running = True
         self.start_sett = ''
         self.edit_angle = True
+        self.sett_window = None
+        self.sett_class = None
+        self.init_class = None
+        self._ui_queue = queue.Queue()
 
         #--------- get config data--------------
         self.config.read(CONFIG)
-        # self.fl_set_angle = float(self.config['DEFAULT']['set_angle'])
-        # self.fl_current_length = float(self.config['DEFAULT']['length'])
-        self.offset_0 = float(self.config['DEFAULT']['offset_0'])
-        self.offset_1 = float(self.config['DEFAULT']['offset_1'])
-        self.offset_2 = float(self.config['DEFAULT']['offset_2'])
-        self.offset_3 = float(self.config['DEFAULT']['offset_3'])
-        self.max_angle = float(self.config['DEFAULT']['max_angle'])
+        settings = logic.load_settings(self.config)
+        self.offsets = settings.offsets
+        self.max_angle = settings.max_angle
+        self.length_divisor = settings.length_divisor
 
         #--------------- create GUI items ------------------
         self.create_gui()
 
-        #---------------initialize Encoder -----------------
-        #self.enc = Rotary(clk_gpio=15, dt_gpio=18, sw_gpio=14)
-        #self.enc.setup_rotary(rotary_callback=self.get_angle,min=-3000, max=16000, debounce=1)
-       
-        #--------------initialize Lenghtsystem for stop ------------
-        #self.len_enc = Rotary(clk_gpio=13, dt_gpio=19, sw_gpio=26)
-        #self.len_enc.setup_rotary(rotary_callback=self.get_length, max=300000, debounce=1)
-
-        #--------------- initialize Relay Pings
-        #self.pi = pigpio.pi()
-        #self.pi.set_mode(PIN_UP, pigpio.OUTPUT)
-        #self.pi.set_mode(PIN_DOWN, pigpio.OUTPUT)
-        #self.pi.set_glitch_filter(PIN_REMOTE_START,300)
-        #self.pi.set_glitch_filter(PIN_REMOTE_STOP,100)
-        #--------------- Remote Pins pigpio ---------------------
-        # self.pi.set_mode( PIN_REMOTE_START, pigpio.INPUT)  # GPIO  23 as input
-        # self.pi.set_pull_up_down(PIN_REMOTE_START, pigpio.PUD_UP)
-        # self.pi.callback(PIN_REMOTE_START, pigpio.FALLING_EDGE, self.start_bending)
-        # self.pi.set_mode(PIN_REMOTE_STOP, pigpio.INPUT)  # GPIO  23 as input
-        # self.pi.set_pull_up_down(PIN_REMOTE_STOP, pigpio.PUD_UP)
-        # self.pi.callback(PIN_REMOTE_STOP, pigpio.FALLING_EDGE, self.stop_bending)
-
-
+        #--------------- hardware (Pi or simulator) ---------
+        self.hw = hardware if hardware is not None else create_hardware()
+        self.hw.setup(on_angle=self.get_angle,
+                      on_length=self.get_length,
+                      on_remote_start=self.start_bending,
+                      on_remote_stop=self.stop_bending)
+        self.controller = logic.BendController(
+            self.hw.write, lambda: self.fl_current_angle, PIN_UP, PIN_DOWN)
 
         ########## Update displays #########
-        self.change_stop_offset(float(self.config['DEFAULT']['stop_offset']))
-        self.setting_angle(self.config['DEFAULT']['set_angle'])
+        self.change_stop_offset(settings.stop_index)
+        self.setting_angle(str(settings.set_angle))
         self.change_edit_angle(True)
-        ######### Load last values of angle and length ###############
-        # self.get_angle(float(self.config['DEFAULT']['angle']))
-        # self.enc.counter = int(self.config['DEFAULT']['angle'])
-        # self.len_enc.counter = int(self.config['DEFAULT']['length'])
+        self._after_id = self.window.after(UI_POLL_MS, self._drain_ui_queue)
 
-        ## open settingswindow after starting#
+    ##------------- thread-safe GUI updates -----------------
+    # Encoder / remote callbacks (pigpio thread) and the bend thread must not
+    # touch tkinter directly; they queue the update and the Tk main loop runs it.
+    def _ui(self, func, *args):
+        self._ui_queue.put((func, args))
+
+    def process_ui_queue(self):
+        while True:
+            try:
+                func, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            func(*args)
+
+    def _drain_ui_queue(self):
+        self.process_ui_queue()
+        if self.running:
+            self._after_id = self.window.after(UI_POLL_MS, self._drain_ui_queue)
 
     ##------------------- create grafic parts of gui -----------------   
     def create_gui(self):
@@ -563,203 +552,183 @@ class GUI():
 
         if value == 'C':
             self.start_sett = self.start_sett + value
-            if self.start_sett =='CCCCC':
-                self.start_sett=''
+            if self.start_sett == 'CCCCC':
+                self.start_sett = ''
                 self.open_settings()
                 return
             if self.edit_angle:
                 self.str_angle = str()
-                self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+                self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle, '°']))
             else:
                 self.str_offset = str()
                 self.canvas.itemconfig(self.current_length, text="")
-            self.button_7['state']='disable'
+            self.button_7['state'] = 'disabled'
             return
 
         if value == 'Enter':
-            self.prev_ins = ""
             if self.edit_angle:
-                if float(self.str_angle) <= self.max_angle:
+                try:
+                    logic.parse_angle(self.str_angle, self.max_angle)
+                except ValueError as e:
+                    print(f"invalid angle: {e}")
+                    self.canvas.itemconfig(self.set_angle, text='Error')
+                else:
                     self.setting_angle(self.str_angle)
-                    self.str_angle = str()
+                self.str_angle = str()
             else:
-                fl_offset = float(self.str_offset)
-                self.stop_offset= fl_offset - self.fl_current_length
+                try:
+                    entered = logic.parse_number(self.str_offset)
+                except ValueError as e:
+                    print(f"invalid stop position: {e}")
+                else:
+                    self.stop_offset = logic.compute_stop_offset(entered, self.fl_current_length)
                 self.str_offset = str()
-            self.button_7['state']='disable'
+                self.display_current_length()
+            self.button_7['state'] = 'disabled'
             return
 
         if self.edit_angle:
-            self.str_angle = self.str_angle + value
-            self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle,'°']))
+            self.str_angle = logic.append_digit(self.str_angle, value)
+            self.canvas.itemconfig(self.set_angle, text=''.join([self.str_angle, '°']))
         else:
-            self.str_offset = self.str_offset + value
+            self.str_offset = logic.append_digit(self.str_offset, value)
             self.canvas.itemconfig(self.current_length, text=self.str_offset)
 
-        self.button_7['state']='normal'
+        self.button_7['state'] = 'normal'
         self.start_sett = ''
 
     def setting_angle(self, angle):
         try:
-            result = eval(angle)
-            print(result)
-            self.canvas.itemconfig(self.set_angle, text=''.join([str(result),'°']))
-            self.fl_set_angle = float(result)
-            self.config.set('DEFAULT','set_angle',str(result))
-            with open(CONFIG,'w') as file:
-                self.config.write(file)
-
-        except Exception as e:
+            result = logic.parse_angle(angle, self.max_angle)
+        except ValueError as e:
             print(e)
             self.canvas.itemconfig(self.set_angle, text='Error')
+            return
+        self.canvas.itemconfig(self.set_angle, text=f'{result:g}°')
+        self.fl_set_angle = result
+        self.save_config('set_angle', f'{result:g}')
+
+    def save_config(self, key, value):
+        self.config.set('DEFAULT', key, str(value))
+        try:
+            with open(CONFIG, 'w') as file:
+                self.config.write(file)
+        except OSError as e:
+            print(f"could not write {CONFIG}: {e}")
 
     def change_selected_button(self, button):
-        self.button_3["bg"]="white"
-        self.button_4["bg"]="white"
-        self.button_5["bg"]="white"
-        self.button_6["bg"]="white"
-        button["bg"]="red"
-        return
+        for b in (self.button_3, self.button_4, self.button_5, self.button_6):
+            b["bg"] = "white"
+        button["bg"] = "red"
 
     def change_stop_offset(self, value):
-        if value == 1:
-            self.stop_offset = self.offset_0
-            self.change_selected_button(self.button_6)
-        elif value == 2:
-            self.stop_offset = self.offset_1
-            self.change_selected_button(self.button_5)
-        elif value == 3:
-            self.stop_offset = self.offset_2
-            self.change_selected_button(self.button_4)
-        elif value == 4:
-            self.stop_offset = self.offset_3
-            self.change_selected_button(self.button_3)
-        str_offset= str(self.stop_offset)
-        self.config.set("DEFAULT",'stop_offset', str(value))
-        with open(CONFIG,'w') as file:
-            self.config.write(file)
-        print(''.join(["Aktueller Anschlagoffset: ", str_offset]))
+        buttons = {1: self.button_6, 2: self.button_5, 3: self.button_4, 4: self.button_3}
+        value = int(value)
+        self.stop_offset = logic.stop_offset_for(value, self.offsets)
+        self.change_selected_button(buttons[value])
+        # Settings.INI stores the selected stop button (1-4) under 'stop_offset'
+        self.save_config('stop_offset', value)
+        print(f"Aktueller Anschlagoffset: {self.stop_offset}")
         self.display_current_length()
-        return
-    
+
     def display_current_angle(self):
-        if self.fl_current_angle>=0:
-            self.canvas.itemconfigure(self.current_angle, text=''.join([f'{self.fl_current_angle:.1f}',"°"]))
-        else:
-            self.canvas.itemconfigure(self.current_angle, text=''.join(['0.0',"°"]))
-    
+        self.canvas.itemconfigure(self.current_angle, text=logic.format_angle(self.fl_current_angle))
+
     def display_current_length(self):
-        self.canvas.itemconfig(self.current_length, text=str(self.fl_current_length + self.stop_offset))
-  
-    def start_bending(self,gpio=0, level=0, tick=0):
+        self.canvas.itemconfig(self.current_length,
+                               text=logic.format_length(self.fl_current_length, self.stop_offset))
+
+    def set_bending_buttons(self, bending):
+        self.button_2['state'] = 'disabled' if bending else 'normal'
+        self.button_1['state'] = 'normal' if bending else 'disabled'
+
+    def start_bending(self, gpio=0, level=0, tick=0):
+        # may be called from the pigpio thread (remote control)
         print("start bending")
-        if self.run_bending==False:
+        if not self.run_bending:
             self.run_bending = True
-            self.button_2['state'] = 'disabled'
-            self.button_1['state'] = 'normal'
-            threading.Thread(target=self.bend,args=[self.fl_set_angle]).start()
-        return
-
-    def print_callback(self, a, n ,c):
-        print(f"callback {c}")
-
+            self._ui(self.set_bending_buttons, True)
+            threading.Thread(target=self.bend, args=[self.fl_set_angle], daemon=True).start()
 
     def bend(self, set_angle):
-        start_time = datetime.now()
-        while self.run_bending == True :
-
-            while(self.fl_current_angle < (set_angle-0.9) and self.run_bending==True):
-                    if (datetime.now()-start_time)>1 and self.fl_current_angle<5.0:
-                        break
-                    # print("Moving up")
-                    self.pi.write(PIN_UP, 1)
-                    time.sleep(0.00001)
-                    # print(self.fl_current_angle)
-            self.pi.write(PIN_UP, 0)
-
-            time.sleep(1)
-
-            while(self.fl_current_angle > 1.0 and self.run_bending==True):
-                    # print("Moving down")
-                    self.pi.write(PIN_DOWN, 1)
-                    time.sleep(0.00001)
-            self.pi.write(PIN_DOWN, 0)
+        try:
+            result = self.controller.run(set_angle, lambda: self.run_bending and self.running)
+            print(f"bend finished: {result}")
+        finally:
             self.run_bending = False
-            self.button_2["state"] = "normal"
-            self.button_1['state'] = 'disabled'
-            return
-        self.button_2["state"] = "normal"
-        self.button_1['state'] = 'disabled'
-        return
+            self._ui(self.set_bending_buttons, False)
 
     def stop_bending(self, gpio=0, level=0, tick=0):
-        if self.run_bending == True:
-            self.run_bending = False
-            self.pi.write(PIN_UP, 0)
-            self.pi.write(PIN_DOWN, 0)
-            print("Bending is stopped")
-            self.button_1['state'] = 'disabled'
-            self.button_2['state'] = 'normal'
+        # may be called from the pigpio thread (remote control)
+        self.run_bending = False
+        self.controller.all_off()
+        print("Bending is stopped")
+        self._ui(self.set_bending_buttons, False)
 
     def get_angle(self, angle):
-        self.fl_current_angle = angle/10
-        # self.config.set('DEFAULT','angle', str(int(angle)))
-        # self.config.write(self.file)
-        self.display_current_angle()
+        # pigpio thread: store value at once (the bend loop reads it), draw later
+        self.fl_current_angle = logic.counts_to_angle(angle)
+        self._ui(self.display_current_angle)
 
     def get_length(self, length):
-        self.fl_current_length = length/20
-        # self.config.set('DEFAULT','length', str(int(length)))
-        # self.config.write(self.file)
-        self.canvas.itemconfigure(self.current_length, text=f'{self.fl_current_length + self.stop_offset:.1f}')
+        length = logic.counts_to_length(length, self.length_divisor)
+        if logic.length_changed(self.fl_current_length, length):
+            self.fl_current_length = length
+            self._ui(self.display_current_length)
 
     def on_closing(self):
         self.running = False
         self.run_bending = False
-        self.window.destroy()
-
-    def open_settings(self,event=None):
+        self.window.after_cancel(self._after_id)
         try:
-            if self.sett_window.state() == "normal":
-                self.sett_window.focus()
-        except:
-            self.sett_window = Toplevel(self.window)
-            self.sett_window.attributes("-fullscreen", True) 
-            self.sett_class = SETTINGS(self.sett_window,self)
-            self.sett_window.lift()
- 
-    def reset_angle(self,single):
+            self.hw.close()
+        finally:
+            self.window.destroy()
+
+    def open_settings(self, event=None):
+        if self.sett_window is not None and self.sett_window.winfo_exists():
+            self.sett_window.focus()
+            return
+        self.sett_window = Toplevel(self.window)
+        self.sett_window.attributes("-fullscreen", True)
+        self.sett_class = SETTINGS(self.sett_window, self)
+        self.sett_window.lift()
+
+    def reset_angle(self, single):
         print("reset angle")
-        self.enc.counter = 0
+        self.hw.reset_angle_counter()
         self.fl_current_angle = 0.0
+        self.display_current_angle()
         if self.init_class:
             if single == 0:
                 self.init_class.init_canvas.itemconfigure(self.init_class.init_text, text="Anschlag auf Nullstellung fahren und mit Enter bestätigen")
-                self.init_class.init_button_1["command"] = self.reset_length 
+                self.init_class.init_button_1["command"] = self.reset_length
             else:
-                del self.init_class
-                self.init_window.destroy()
-
+                self.close_init()
 
     def reset_length(self):
         print("reset length")
-        self.len_enc.counter = 0
-        self.fl_current_length = 0
+        self.hw.reset_length_counter()
+        self.fl_current_length = 0.0
         self.display_current_length()
+        self.close_init()
+
+    def close_init(self):
         if self.init_class:
-            del self.init_class
+            self.init_class = None
             self.init_window.destroy()
 
-    def initialize(self,mode,single=0):
+    def initialize(self, mode, single=0):
         self.init_window = Toplevel(self.window)
-        self.init_window.attributes("-fullscreen", True) 
-        self.init_class = INIT(self.init_window,self,mode,single)
+        self.init_window.attributes("-fullscreen", True)
+        self.init_class = INIT(self.init_window, self, mode, single)
 
     def close_settings(self):
         if self.sett_class:
-            del self.sett_class
+            self.sett_class = None
             self.sett_window.destroy()
-        
+            self.sett_window = None
+
 class SETTINGS():
     def __init__(self,sett_window,gui) -> None:
         super().__init__()
@@ -907,13 +876,17 @@ class INIT():
 
 # -------------------- Start Mainloop --------------------
 if __name__ == "__main__":
+    if sys.platform.startswith("linux") and not os.environ.get('DISPLAY'):
+        print('no display found. Using :0.0')
+        os.environ['DISPLAY'] = ':0.0'
     window = Tk()
-    # window.attributes("-fullscreen", True) 
     window.geometry("1280x800")
     window.configure(bg = "#FFFFFF")
     window.resizable(True, True)
     gui = GUI(window)
     window.protocol("WM_DELETE_WINDOW", gui.on_closing)
-    # window.after(10,lambda: gui.initialize("angle",0))
+    if not gui.hw.simulated:
+        # on the machine: fullscreen and zero the encoders after start-up
+        window.attributes("-fullscreen", True)
+        window.after(10, lambda: gui.initialize("angle", 0))
     window.mainloop()
-
